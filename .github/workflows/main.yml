@@ -1,0 +1,147 @@
+name: Build Shifa2 Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shifa2-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Extract, validate and build Shifa2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or extract Shifa2 project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find_project() {
+            while IFS= read -r settings_file; do
+              candidate="${settings_file%/settings.gradle}"
+              [[ -n "$candidate" ]] || candidate="."
+              if [[ -f "$candidate/build.gradle" \
+                && -f "$candidate/app/build.gradle" \
+                && -f "$candidate/app/src/main/AndroidManifest.xml" \
+                && -f "$candidate/app/src/main/assets/index.html" ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done < <(find . -type f -name settings.gradle \
+              -not -path './.git/*' \
+              -not -path './.shifa2-extracted/*' -print | sort)
+            return 1
+          }
+
+          PROJECT_DIR=""
+          if PROJECT_DIR="$(find_project)"; then
+            echo "Found an already-extracted Shifa2 project: $PROJECT_DIR"
+          else
+            ZIP_FILE=""
+            for candidate in \
+              "Shifa2-Professional-Offline-3.0.2-AUDITED.zip" \
+              "Shifa2-Professional-Offline-3.0.2-REPAIRED.zip"; do
+              if [[ -f "$candidate" ]]; then ZIP_FILE="$candidate"; break; fi
+            done
+
+            if [[ -z "$ZIP_FILE" ]]; then
+              ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -print | sort | head -n 1 || true)"
+            fi
+
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "ERROR: No extracted Shifa2 project and no ZIP archive found in repository root."
+              echo "Repository root contents:"
+              ls -la
+              exit 1
+            fi
+
+            echo "Extracting project archive: $ZIP_FILE"
+            rm -rf .shifa2-extracted
+            mkdir -p .shifa2-extracted
+            unzip -q "$ZIP_FILE" -d .shifa2-extracted
+
+            PROJECT_DIR="$(find .shifa2-extracted -type f -name settings.gradle -print -quit | sed 's#/settings.gradle$##')"
+            if [[ -z "$PROJECT_DIR" || ! -f "$PROJECT_DIR/app/build.gradle" || ! -f "$PROJECT_DIR/app/src/main/assets/index.html" ]]; then
+              echo "ERROR: ZIP was extracted, but a valid Android project root was not found."
+              find .shifa2-extracted -maxdepth 5 -type f | sort | head -200
+              exit 1
+            fi
+          fi
+
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          [[ -n "$PROJECT_DIR" ]] || PROJECT_DIR="."
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project root: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/settings.gradle"
+          test -f "$PROJECT_DIR/build.gradle"
+          test -f "$PROJECT_DIR/app/build.gradle"
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+          test -f "$PROJECT_DIR/app/src/main/assets/index.html"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Set up Android SDK packages
+        uses: android-actions/setup-android@v4
+        with:
+          # setup-android v4 no longer requests Google's removed `tools` package.
+          # Command-line tools (including sdkmanager) are provisioned by the action.
+          packages: platform-tools
+
+      - name: Install compile SDK and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Validate project, XML and JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash scripts/validate.sh
+
+      - name: Build debug APK
+        shell: bash
+        run: gradle --no-daemon --stacktrace -p "$PROJECT_DIR" assembleDebug
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          file "$APK"
+          ls -lh "$APK"
+
+      - name: Upload Shifa2 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shifa2-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
